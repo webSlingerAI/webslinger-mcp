@@ -140,10 +140,6 @@ The full tool list is `list_scripts`, `describe_script`, `run_script`,
 
 - `mcp_server.py` - the MCP server (stdio JSON-RPC), exposing the tools
   listed above.
-- `taskSpinner.py` - the native messaging host / launch and scheduling
-  library that `mcp_server.py` imports for Chrome launch, profile registry
-  lookup, schedule handling, and file locking. It is not run directly for
-  MCP use; it is imported as a module.
 - `mcp_config.example.json` - a template for your own `mcp_config.json`
   (see below).
 
@@ -154,8 +150,7 @@ Windows native messaging manifest, registry entries, and the local
 `profileRegistry.json` this server reads to know which Chrome profile and
 extension copy to launch. Install the webSlinger extension from
 [webslinger.ai](https://webslinger.ai) or the Chrome Web Store first; that
-installer places a full taskSpinner checkout (including this same
-`taskSpinner.py`) under `%LOCALAPPDATA%\webSlinger\taskSpinner` and performs
+installer places a full taskSpinner checkout under `%LOCALAPPDATA%\webSlinger\taskSpinner` and performs
 the one-time OS-level registration this MCP server relies on.
 
 ## Installation
