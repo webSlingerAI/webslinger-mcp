@@ -139,38 +139,46 @@ The full tool list is `list_scripts`, `describe_script`, `run_script`,
 ## What's in this repository
 
 - `mcp_server.py` - the MCP server (stdio JSON-RPC), exposing the tools
-  listed above.
+  listed above. This is the readable, auditable copy of exactly the file the
+  webSlinger installer places on your machine.
 - `mcp_config.example.json` - a template for your own `mcp_config.json`
   (see below).
 
-This repository is the standalone MCP server component only. It depends on
-**taskSpinner already being installed and registered on the machine** by the
-main webSlinger browser extension - the extension's installer sets up the
-Windows native messaging manifest, registry entries, and the local
-`profileRegistry.json` this server reads to know which Chrome profile and
-extension copy to launch. Install the webSlinger extension from
-[webslinger.ai](https://webslinger.ai) or the Chrome Web Store first; that
-installer places a full taskSpinner checkout under `%LOCALAPPDATA%\webSlinger\taskSpinner` and performs
-the one-time OS-level registration this MCP server relies on.
+**This repository is not meant to be cloned and run on its own.**
+`mcp_server.py` imports `taskSpinner`, the Windows native messaging host that
+launches Chrome, holds the per-profile run lock, and reads
+`profileRegistry.json`. taskSpinner is not published here; it is installed,
+registered with Chrome, and kept up to date by the webSlinger installer. The
+copy of `mcp_server.py` that the installer places next to it - together with a
+bundled Python runtime and every dependency, including the MCP SDK - is the
+one you register with your MCP client. Read the source here; run the installed
+copy.
 
 ## Installation
 
-1. Install the webSlinger browser extension and run its installer at least
-   once with Chrome open, so `profileRegistry.json` exists and the native
-   messaging host is registered. Launch one automation from your webSlinger
-   account and click Enable to grant automation permissions.
-2. Clone this repository (or download it) anywhere on your machine.
-3. Install the Python dependencies: `mcp`, `psutil`, and `pytz`.
-4. Copy `mcp_config.example.json` to `mcp_config.json` in the same directory
-   and fill in your API key (see below) - or set the `WEBSLINGER_API_KEY`
-   environment variable instead.
+1. Install the webSlinger extension from
+   [webslinger.ai](https://webslinger.ai) or the Chrome Web Store.
+2. Download `webSlinger_Setup.zip` from the Install page on
+   [webslinger.ai](https://webslinger.ai), extract it, and run `setup.bat`.
+   This installs taskSpinner, the MCP server, the bundled Python runtime, and
+   all dependencies under `%LOCALAPPDATA%\webSlinger\`, and performs the
+   one-time Chrome native-messaging registration the server relies on. You do
+   not need Python of your own and there is nothing to `pip install`.
+3. Launch one automation from your webSlinger account and click Enable. This
+   grants automation permissions and registers your Chrome profile in
+   `profileRegistry.json`, which the server reads to know which browser copy
+   to drive.
+4. Create `~/webSlinger/taskSpinner/mcp_config.json` with your API key (see
+   below), or set the `WEBSLINGER_API_KEY` environment variable instead.
 
-Note that regardless of where you clone this repo, the MCP server reads its
-config from and writes its logs/run records under
-`~/webSlinger/taskSpinner/` (your home directory) rather than the repo
-checkout directory - this keeps runtime state stable even if you move or
-re-clone the repo. Copy `mcp_config.example.json` there as
-`~/webSlinger/taskSpinner/mcp_config.json`.
+Note that the MCP server reads its config from and writes its logs and run
+records under `~/webSlinger/taskSpinner/` (your home directory), *not* the
+`%LOCALAPPDATA%` directory the program files are installed to. Reinstalling
+or upgrading replaces the program files and leaves your configuration and run
+history untouched.
+
+Windows only. taskSpinner is a Windows native messaging host; macOS and Linux
+hosts are planned but not yet available.
 
 ## MCP server configuration (mcp_config.json)
 
@@ -179,8 +187,7 @@ The MCP server reads `~/webSlinger/taskSpinner/mcp_config.json`. Copy
 
 ```json
 {
-    "api_key": "wsk_...",
-    "environment": "prod"
+    "api_key": "wsk_..."
 }
 ```
 
@@ -189,7 +196,6 @@ All fields:
 | Field             | Required | Values / default        | Purpose |
 |-------------------|----------|--------------------------|---------|
 | `api_key`         | yes*     | your webSlinger API key | The credential shown on your webslinger.ai account page - the same one pasted into the extension. Its SHA-256 hash selects the Chrome profile and extension to launch (see below) and scopes schedule directories. |
-| `environment`     | no       | `dev` (default) / `prod`| Selects the server endpoint for script listing and metadata. Must match the environment your extension is configured for, or the key-hash guard will refuse runs. |
 | `extension_id`    | no       | Chrome extension id     | Manual override of which extension copy to launch. Normally omitted - the extension registers its own identity (see below). |
 | `max_run_history` | no       | positive int, default 50| Number of run record directories retained under `outputData/mcpRuns/`. |
 | `prune_runs`      | no       | `true` (default)        | Set `false` to keep all run records for auditing. |
@@ -224,8 +230,8 @@ Launch resolution precedence:
 
 Every launch URL carries the requesting key's hash. The extension compares
 it against its own stored key and refuses with `API_KEY_MISMATCH` on
-disagreement, so account or environment switches fail loudly instead of
-executing under the wrong account.
+disagreement, so a mix-up between accounts fails loudly instead of executing
+under the wrong one.
 
 ## Tier limits and usage recording
 
@@ -242,36 +248,58 @@ Execution is gated and recorded per API key on every launch path:
 
 ## Registering the MCP server
 
+Point your client at the wrapper the installer created, substituting your
+Windows username. It invokes the bundled Python for you, so the server runs on
+its own interpreter and its own copy of the MCP SDK and cannot conflict with
+the package versions in your project's environment.
+
 Claude Code:
 
 ```
-claude mcp add webslinger --scope user -- python /path/to/webslinger-mcp/mcp_server.py
+claude mcp add webslinger --scope user -- "C:\Users\YourName\AppData\Local\webSlinger\taskSpinner\mcp_server.bat"
+```
+
+Claude Desktop - in `%APPDATA%\Claude\claude_desktop_config.json`. Backslashes
+must be doubled; this is JSON, and `\U` in a Windows path is read as an escape
+sequence:
+
+```json
+{
+    "mcpServers": {
+        "webslinger": {
+            "command": "C:\\Users\\YourName\\AppData\\Local\\webSlinger\\taskSpinner\\mcp_server.bat"
+        }
+    }
+}
 ```
 
 Claude Agent SDK - entry in `ClaudeAgentOptions.mcp_servers`:
 
 ```python
 "webslinger": {
-    "command": "python",
-    "args": ["/path/to/webslinger-mcp/mcp_server.py"],
+    "command": r"C:\Users\YourName\AppData\Local\webSlinger\taskSpinner\mcp_server.bat",
     "env": {"WEBSLINGER_API_KEY": "wsk_..."}
 }
 ```
 
-Machine requirements: this repo checkout, Python with `mcp`, `psutil`, and
-`pytz` installed, Chrome with the webSlinger extension loaded at least once
-so `profileRegistry.json` exists, and automation permissions granted in the
-extension (launch one automation from webslinger.ai and click Enable).
+Write the path out in full rather than using `%LOCALAPPDATA%` - most MCP
+clients store the command literally and never expand environment variables.
+
+Machine requirements: Windows, Chrome with the webSlinger extension loaded at
+least once so `profileRegistry.json` exists, and automation permissions
+granted in the extension (launch one automation from webslinger.ai and click
+Enable). The installer supplies everything else.
 
 ## Troubleshooting
 
 | Symptom | Cause / fix |
 |---|---|
-| `Access to the specified native messaging host is forbidden` | The active extension copy is not in the native messaging manifest's `allowed_origins`. Reload/reinstall the webSlinger extension so it re-registers, or reinstall taskSpinner via the extension's installer. |
+| `Access to the specified native messaging host is forbidden` | The active extension copy is not in the native messaging manifest's `allowed_origins`. The installer authorizes the one Web Store id it detects; if you run a second copy, add its id to `%LOCALAPPDATA%\webSlinger\taskSpinner\com.webslinger.taskspinner.json` and restart Chrome. |
+| `ModuleNotFoundError: No module named 'taskSpinner'` | You are running this repository's `mcp_server.py` directly. It needs the native messaging host beside it - register the installed `mcp_server.bat` instead (see Registering the MCP server). |
 | MCP reconnect error `-32000` | The server crashed at startup - almost always a malformed `mcp_config.json`. Validate with `python -m json.tool`. |
 | Status `not_configured` | No API key in `mcp_config.json` / `WEBSLINGER_API_KEY`. |
 | Status `launch_failed`, reason `profile_not_registered` | The configured key's hash has no row in `profileRegistry.json`. Open Chrome with the extension active (and that key configured) so it registers. |
-| `API_KEY_MISMATCH` in run status | The extension's stored key differs from the MCP config's key - account or dev/prod environment switch. Align the two. |
+| `API_KEY_MISMATCH` in run status | The extension's stored key differs from the MCP config's key. Copy the key from your account page into both. |
 | Chrome opens a blocked-page tab | The launched extension id is disabled or wrong. Delete any stale `extension_id` override in `mcp_config.json` and reload the extension so it re-registers. |
 | Status `not_allowed` | Tier gate or monthly execution limit; the message passes through the server's explanation. |
 

@@ -35,6 +35,7 @@ import os
 import re
 import secrets
 import shutil
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -44,6 +45,14 @@ from typing import Any
 
 import pytz
 from mcp.server.fastmcp import Context, FastMCP
+
+# Ensure the sibling taskSpinner.py is importable when launched by the bundled
+# webSlinger Python, whose python312._pth puts the interpreter in isolated mode
+# (sys.flags.isolated == 1). Isolated mode does NOT add the script's own
+# directory to sys.path and ignores PYTHONPATH entirely, so without this the
+# installed mcp_server.bat dies at import and the MCP client reports reconnect
+# error -32000. Same guard as keyCocoon/keybunker_helper.py.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from taskSpinner import TaskSpinner
 
@@ -73,6 +82,14 @@ PROGRESS_INTERVAL_SECONDS = 5.0
 DEFAULT_MAX_RUN_HISTORY = 50
 HTTP_TIMEOUT_SECONDS = 30
 
+# A run that's still in this process's _held_locks this long without a
+# terminal status.json is presumed dead (hung automation, a crashed browser,
+# a rate-limited site) rather than genuinely still in progress - real runs
+# finish in well under a minute. Without this, one hung run blocks every
+# later run_script/start_run call for its Chrome profile until someone
+# notices and calls cancel_run by hand.
+STALE_RUN_TIMEOUT_SECONDS = 600
+
 SCHEDULE_TYPES = ('once', 'daily', 'weekly', 'monthly', 'hourly', 'interval')
 
 # Extension error codes that classify as environment failures (fixable setup /
@@ -100,7 +117,10 @@ class WebSlingerMcpServer:
 
         self.config = self._load_config()
 
-        environment = self.config.get('environment', 'dev')
+        # Defaults to prod: the overwhelming majority of installs are end users
+        # running the shipped installer against a production account. A dev
+        # machine states 'dev' explicitly.
+        environment = self.config.get('environment', 'prod')
         if environment not in SERVER_ENDPOINTS:
             raise ValueError(
                 f"mcp_config.json has invalid environment '{environment}'. "
@@ -178,7 +198,7 @@ class WebSlingerMcpServer:
             'error': 'No webSlinger API key configured for the MCP server.',
             'remediation': (
                 f"Create {self.base_dir / 'mcp_config.json'} containing "
-                '{"api_key": "<your webSlinger API key>", "environment": "dev"} '
+                '{"api_key": "<your webSlinger API key>"} '
                 'or set the WEBSLINGER_API_KEY environment variable. The API key is the same '
                 'credential pasted into the webSlinger extension (shown on the webslinger.ai account page). '
                 'See taskSpinner/README.md and mcp_config.example.json for all fields.'
@@ -401,8 +421,13 @@ class WebSlingerMcpServer:
     def _acquire_run_lock(self, profile_name: str, run_id: str):
         """Acquire the exclusive per-profile run lock for a new run.
         Returns {'success': True} or a 'busy' status dict (expected contention)."""
-        for held_run_id, (held_profile, _handle) in self._held_locks.items():
-            if held_profile == profile_name:
+        # Snapshot via list() - auto-releasing a stale entry below mutates
+        # _held_locks mid-iteration.
+        for held_run_id, (held_profile, _handle, acquired_at) in list(self._held_locks.items()):
+            if held_profile != profile_name:
+                continue
+            elapsed = (datetime.now(timezone.utc) - acquired_at).total_seconds()
+            if elapsed < STALE_RUN_TIMEOUT_SECONDS:
                 return {
                     'success': False,
                     'status': 'busy',
@@ -410,6 +435,27 @@ class WebSlingerMcpServer:
                     'active_run_id': held_run_id,
                     'remediation': 'Wait for the active run to finish (get_run_status), or cancel_run it.',
                 }
+            # Stale - held past the timeout with no sign of finishing.
+            # Recover automatically instead of leaving every future run on
+            # this profile blocked until someone notices and calls
+            # cancel_run by hand.
+            self.logger.warning(
+                f"Auto-releasing stale lock: run {held_run_id!r} on profile "
+                f"{profile_name!r} has been held {elapsed:.0f}s, exceeding "
+                f"the {STALE_RUN_TIMEOUT_SECONDS}s staleness timeout."
+            )
+            held_run_dir = self._run_dir(held_run_id)
+            if (held_run_dir / 'status.json').exists():
+                # It actually finished - record the real result instead of
+                # overwriting it with a fake 'abandoned'.
+                self._finalize_terminal_run(held_run_id, held_run_dir)
+            else:
+                self._release_run_lock(held_run_id)
+                self._update_run_request(
+                    held_run_dir,
+                    final_status='abandoned', failure_class='timeout',
+                    completed_at=_utc_now_iso(),
+                )
 
         handle = self.spinner.acquire_profile_lock(profile_name)
         if handle is None:
@@ -435,7 +481,7 @@ class WebSlingerMcpServer:
             'started_at': _utc_now_iso(),
             'pid': os.getpid(),
         }, indent=2), encoding='utf-8')
-        self._held_locks[run_id] = (profile_name, handle)
+        self._held_locks[run_id] = (profile_name, handle, datetime.now(timezone.utc))
         return {'success': True}
 
     def _release_run_lock(self, run_id: str) -> None:
@@ -444,7 +490,7 @@ class WebSlingerMcpServer:
                 f"_release_run_lock called for run '{run_id}' which this process does not hold. "
                 f"Held locks: {sorted(self._held_locks)}. This indicates a bug in run lifecycle management."
             )
-        profile_name, handle = self._held_locks.pop(run_id)
+        profile_name, handle, _acquired_at = self._held_locks.pop(run_id)
         sidecar = self._active_run_sidecar_path(profile_name)
         if sidecar.exists():
             sidecar.unlink()
